@@ -76,7 +76,11 @@ aws-types = "1"
 # Google's official Rust SDK for Cloud Storage -- backs the keyless
 # (Application Default Credentials) native-GCS replication target.  1.x is
 # GA / API-stable.
-google-cloud-storage = "1"
+#
+# 1.21 is a floor, not a preference: before it, reads sent an object name's
+# `%` unencoded, so a name such as `a%2Fb` (every chunk name has one) was
+# looked up as `a/b`.  `gcs_bucket::get_object` relies on the fix.
+google-cloud-storage = "1.21"
 # Google's official Rust auth crate.  Pulled in explicitly so we can name
 # the `CredentialsProvider` trait that we implement for the GCS-native
 # `credentials_process` external-command auth path.

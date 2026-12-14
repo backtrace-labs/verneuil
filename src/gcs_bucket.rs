@@ -174,21 +174,16 @@ impl GcsInner {
     /// GET (`Storage::read_object`).  Streams the object body and
     /// collects it; verneuil callers want the full bytes.
     pub async fn get_object(&self, bucket: &str, key: &str) -> Result<(Vec<u8>, u16), BoxError> {
-        // google-cloud-storage 1.x builds the ReadObject URL (data plane =
-        // JSON/HTTP) as `/storage/v1/b/{bucket}/o/{enc(key)}`, and its `enc()`
-        // percent-encoder escapes '/', ':', etc. but *not* '%' (see the crate's
-        // storage/client.rs `ENCODED_CHARS`).  Verneuil object names are already
-        // percent-encoded and contain literal "%3A"/"%2F", so GCS's URL layer
-        // would decode those a *second* time and look up the wrong (decoded)
-        // name -> 404.  Pre-escape '%' -> '%25' so the on-wire path decodes back
-        // to our exact object name.  Only the read path needs this: write_object
-        // passes the name as a query parameter (reqwest escapes '%'), and the
-        // control-plane ops (update_object / get_bucket) are gRPC (name sent
-        // verbatim).
-        let key = key.replace('%', "%25");
+        // Verneuil object names contain literal "%3A"/"%2F".  The key is
+        // passed as is: google-cloud-storage builds the URL path as
+        // `/storage/v1/b/{bucket}/o/{enc(key)}`, and from 1.21 on `enc()`
+        // escapes '%' too (Cargo.toml requires 1.21).  Before 1.21 it did
+        // not, and this code pre-escaped '%' -> '%25' to compensate; with a
+        // fixed SDK that pre-escape is encoded a second time and every read
+        // of such a name 404s.
         let mut resp = match self
             .storage
-            .read_object(bucket_resource_name(bucket), key)
+            .read_object(bucket_resource_name(bucket), key.to_string())
             .send()
             .await
         {
