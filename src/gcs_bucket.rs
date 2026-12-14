@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bytes::Bytes;
+use google_cloud_auth::credentials::{Builder as CredentialsBuilder, Credentials};
 use google_cloud_storage::client::{Storage, StorageControl};
 use google_cloud_storage::model::{Bucket as GcsBucketResource, Object};
 use google_cloud_wkt::FieldMask;
@@ -90,25 +91,35 @@ fn cached_clients(credentials_process: Option<String>) -> Result<Clients, BoxErr
 
 fn build_clients(credentials_process: Option<String>) -> Result<Clients, BoxError> {
     crate::executor::block_on_with_executor(|| async move {
-        // A provider per client: each of Storage / StorageControl keeps its
-        // own token cache, and they are not interchangeable.
-        let storage_builder = Storage::builder();
-        let control_builder = StorageControl::builder();
-
-        let (storage_builder, control_builder) = match credentials_process {
-            Some(cmd) => (
-                storage_builder.with_credentials(GcsCredentialsProcessProvider::new(cmd.clone())),
-                control_builder.with_credentials(GcsCredentialsProcessProvider::new(cmd)),
-            ),
-            None => (storage_builder, control_builder),
+        // One credential, cloned into both clients.  A credential owns its
+        // token cache, so a credential per client would mean two tokens
+        // for one identity: two fetches from the metadata server and two
+        // background refresh tasks with ADC, or two runs of the command
+        // with a credentials_process.  (The ADC refresh task is spawned on
+        // the shared executor, which stays up for the life of the process.)
+        let credentials: Credentials = match credentials_process {
+            Some(cmd) => GcsCredentialsProcessProvider::new(cmd).into(),
+            None => CredentialsBuilder::default()
+                .build()
+                .map_err(|e| -> BoxError {
+                    Box::new(GcsError(format!("Application Default Credentials: {e}")))
+                })?,
         };
 
-        let storage = storage_builder.build().await.map_err(|e| -> BoxError {
-            Box::new(GcsError(format!("Storage::builder().build(): {e}")))
-        })?;
-        let control = control_builder.build().await.map_err(|e| -> BoxError {
-            Box::new(GcsError(format!("StorageControl::builder().build(): {e}")))
-        })?;
+        let storage = Storage::builder()
+            .with_credentials(credentials.clone())
+            .build()
+            .await
+            .map_err(|e| -> BoxError {
+                Box::new(GcsError(format!("Storage::builder().build(): {e}")))
+            })?;
+        let control = StorageControl::builder()
+            .with_credentials(credentials)
+            .build()
+            .await
+            .map_err(|e| -> BoxError {
+                Box::new(GcsError(format!("StorageControl::builder().build(): {e}")))
+            })?;
         Ok(Clients { storage, control })
     })
 }
