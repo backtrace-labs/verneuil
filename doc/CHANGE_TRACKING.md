@@ -28,7 +28,8 @@ because the updated snapshot is published to disk atomically.  Until
 the snapshot is fully updated, a crash in the change tracking logic
 will result in a mismatch between the source database file and the
 most recent snapshot.  The next write transaction will detect the
-mismatch and reconstruct a snapshot from scratch.
+mismatch and rebuild the snapshot by reading every chunk of the
+file again (see "Rescanning" below).
 
 At first sight, the change counter should suffice; it is definitely
 necessary in order to detect writes by other VFSes than Verneuil
@@ -44,7 +45,39 @@ mix in a UUID.
 Incremental replication is only invoked conservatively: never after a
 reboot, nor immediately after [rolling back a hot journal](https://www.sqlite.org/atomiccommit.html#_rollback).
 In the first case, Verneuil will fail to find any replication state,
-since the replication buffer is tagged with a boot id.  In the second
-case, the sqlite change counter will match, but the UUID xattr will
-not.  In both cases, Verneuil will thus disregard any preexisting
-snapshot and build a fresh one.
+since the replication buffer is tagged with a boot id, and will build
+a fresh snapshot.  In the second case, the sqlite change counter will
+match, but the UUID xattr will not, so Verneuil will not trust the
+preexisting snapshot to describe the file: usually it builds a fresh
+one, because the failed transaction's snapshot attempt cleared the
+version id, and otherwise it rescans the file (below).
+
+Rescanning
+----------
+
+When the most recent snapshot no longer matches the database file,
+Verneuil cannot know which chunks changed, so it reads and
+fingerprints every chunk again.  It still compares each fingerprint
+with the stale snapshot's, though, and only stages (prepares for
+upload) the chunks that differ.  That is safe because every chunk a
+staged snapshot names is still staged, already handed to the copier,
+or already uploaded (barring a race between concurrent snapshots of
+the same database, which incremental updates are exposed to just the
+same, and which the copier's patrol eventually repairs).  Chunk garbage collection only ever runs right
+after a snapshot is published: either it keeps every chunk that
+snapshot names, or it runs after that snapshot's chunks were also
+hard-linked into the copier's "ready" buffer, and the copier only
+deletes chunks once it has uploaded them.
+
+The exception is when replicated chunks have gone missing.  When the
+`Copier`'s daily patrol fails to find a chunk it wants to keep alive,
+it leaves a `.force_full_snapshot` request in the replication buffer
+(and also clears the database's version id and deletes the staged
+snapshot).  Every snapshot that starts while the request is pending
+honours it before anything else: it reuses nothing from the staged
+snapshot, re-stages every chunk, and only then clears the request.
+(A snapshot already under way when the request appears neither
+honours nor clears it; the next one does.)  The request is a file
+rather than something inferred from the version id, because the
+version id can be re-stamped by another connection before the next
+snapshot, and is never empty on filesystems without xattrs.

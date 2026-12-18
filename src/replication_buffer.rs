@@ -300,6 +300,23 @@ const DOT_METADATA: &str = ".metadata";
 /// back in time when a copier is slow to upload an old manifest blob.
 const DOT_META_COPY_LOCK: &str = ".meta_copy_lock";
 
+/// The ".force_full_snapshot" file, in the "staging" subdirectory, is
+/// a copier's request that the next snapshot of the db be rebuilt
+/// from scratch; see `request_full_snapshot`.  Not at the toplevel:
+/// writing or removing it there would change the buffer directory's
+/// mtime, which `newest_db_spool_directory` and `copy_all_spool_paths`
+/// use to tell the live buffer for a path from stale ones.
+const DOT_FORCE_FULL_SNAPSHOT: &str = ".force_full_snapshot";
+
+/// Returns the path of the full snapshot request in the buffer
+/// directory `spool_path`.
+fn full_snapshot_request_path(spool_path: &Path) -> PathBuf {
+    let mut path = spool_path.to_owned();
+    path.push(STAGING);
+    path.push(DOT_FORCE_FULL_SNAPSHOT);
+    path
+}
+
 const CHUNKS: &str = "chunks";
 const META: &str = "meta";
 const SCRATCH: &str = "scratch";
@@ -1208,6 +1225,46 @@ fn read_manifest_at_path(
     }
 }
 
+/// A pending request, left in a buffer directory by
+/// `request_full_snapshot`, that the next snapshot be rebuilt from
+/// scratch.  Holds the random token written with that request, so
+/// whoever honours it can remove that request and not a newer one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FullSnapshotRequest(Vec<u8>);
+
+/// Asks that the next snapshot of the db whose buffer directory is
+/// `spool_path` be rebuilt from scratch -- every chunk re-read and
+/// re-staged, nothing reused from the staged manifest -- until a
+/// snapshot does exactly that and clears the request.
+///
+/// The copier asks for this when replicated chunks have gone missing:
+/// re-staging everything is how they come back.  The request is a
+/// file rather than anything inferred from the db file's version id
+/// or the staged manifest's absence, because neither of those
+/// survives everything that can happen before the next snapshot (a
+/// failed delete, another connection stamping a fresh version id,
+/// filesystems without xattrs); a file stays until it is honoured.
+/// It is written atomically, under a fresh random token, as a staging
+/// scratch file renamed into place: like every other file in the
+/// buffer, it is then readable by processes running as other users,
+/// and a crash before the rename leaves nothing behind that the
+/// scratch directory cleanup would not sweep.
+pub(crate) fn request_full_snapshot(spool_path: &Path) -> Result<()> {
+    use rand::RngCore;
+    use std::io::Write;
+
+    let mut token = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut token);
+
+    let (temp, _) = create_scratch_file(spool_path.to_owned())?;
+    temp.as_file()
+        .write_all(&token)
+        .map_err(|e| chain_error!(e, "failed to write full snapshot request", ?spool_path))?;
+    temp.persist(full_snapshot_request_path(spool_path))
+        .map_err(|e| chain_error!(e, "failed to publish full snapshot request", ?spool_path))?;
+    Ok(())
+}
+
 /// Returns the path to the staging directory under `parent`; it may
 /// be updated concurrently.
 pub(crate) fn mutable_staging_directory(parent: PathBuf) -> PathBuf {
@@ -1428,6 +1485,52 @@ impl ReplicationBuffer {
     #[cfg(test)]
     pub fn new_for_test(spooling_directory: PathBuf) -> Self {
         ReplicationBuffer { spooling_directory }
+    }
+
+    /// Returns the pending request for a from-scratch snapshot of
+    /// this buffer's db, if any; see `request_full_snapshot`.
+    ///
+    /// A request we cannot read is reported and otherwise ignored:
+    /// treating it as pending would make every snapshot a full one
+    /// for as long as the error lasts, and the copier's other repair
+    /// steps (clearing the version id, deleting the staged manifest)
+    /// still apply.
+    pub fn full_snapshot_request(&self) -> Option<FullSnapshotRequest> {
+        let path = full_snapshot_request_path(&self.spooling_directory);
+        match std::fs::read(&path) {
+            Ok(token) => Some(FullSnapshotRequest(token)),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                let _ = chain_warn!(e, "failed to read full snapshot request", ?path);
+                None
+            }
+        }
+    }
+
+    /// Removes the full snapshot request `honoured`, once a snapshot
+    /// has been rebuilt from scratch, unless it has since been
+    /// replaced by a newer request.
+    ///
+    /// The read and the removal are not atomic: a new request renamed
+    /// into place between the two is removed too.  That can only
+    /// happen while the from-scratch snapshot that honoured the older
+    /// request is finishing, and the copier's other repair steps for
+    /// the newer request still apply, as they did before requests
+    /// existed.
+    pub fn clear_full_snapshot_request(&self, honoured: &FullSnapshotRequest) {
+        let path = full_snapshot_request_path(&self.spooling_directory);
+        match std::fs::read(&path) {
+            Ok(token) if token == honoured.0 => {
+                drop_result!(std::fs::remove_file(&path),
+                             e => filtered_io_error!(e, ErrorKind::NotFound => Level::DEBUG,
+                                                     "failed to clear full snapshot request", ?path));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = chain_warn!(e, "failed to read full snapshot request", ?path);
+            }
+        }
     }
 
     /// Attempts to create a staging directory for the replication
@@ -2567,4 +2670,87 @@ fn bench_classify_staged_chunks() {
         );
         assert_eq!(old, new);
     }
+}
+
+/// Clearing a full snapshot request removes the request that was
+/// honoured, and leaves a newer one alone.
+#[test]
+fn test_clear_full_snapshot_request_spares_a_newer_one() {
+    let dir = tempfile::tempdir().expect("must create temp dir");
+    let buf = ReplicationBuffer::new_for_test(dir.path().to_owned());
+    buf.ensure_staging_dir(
+        &ReplicationTargetList {
+            replication_targets: Vec::new(),
+        },
+        /*overwrite_meta=*/ false,
+    );
+
+    let buffer_mtime = std::fs::metadata(dir.path())
+        .expect("must stat")
+        .modified()
+        .expect("mtime");
+    request_full_snapshot(dir.path()).expect("must request");
+    let first = buf.full_snapshot_request().expect("must see the request");
+
+    // Readable by every user, like the rest of the buffer: a tracker
+    // running as another user must still see it.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(full_snapshot_request_path(dir.path()))
+            .expect("must stat the request")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o444, 0o444, "mode {:o}", mode);
+    }
+
+    // A newer request lands before the first is cleared.
+    request_full_snapshot(dir.path()).expect("must request");
+    let second = buf.full_snapshot_request().expect("must see the request");
+    assert_ne!(first, second);
+
+    buf.clear_full_snapshot_request(&first);
+    assert_eq!(buf.full_snapshot_request(), Some(second.clone()));
+
+    // None of this may touch the buffer directory itself, whose mtime
+    // tells the live buffer for a path from stale ones.
+    assert_eq!(
+        std::fs::metadata(dir.path())
+            .expect("must stat")
+            .modified()
+            .expect("mtime"),
+        buffer_mtime
+    );
+
+    buf.clear_full_snapshot_request(&second);
+    assert_eq!(buf.full_snapshot_request(), None);
+
+    // Clearing what is no longer there is fine.
+    buf.clear_full_snapshot_request(&second);
+}
+
+/// A request that cannot be read is ignored, not treated as pending:
+/// treating it as pending would turn every snapshot into a full one
+/// for as long as the error lasts.
+#[test]
+fn test_unreadable_full_snapshot_request_is_ignored() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("must create temp dir");
+    let buf = ReplicationBuffer::new_for_test(dir.path().to_owned());
+    buf.ensure_staging_dir(
+        &ReplicationTargetList {
+            replication_targets: Vec::new(),
+        },
+        /*overwrite_meta=*/ false,
+    );
+    request_full_snapshot(dir.path()).expect("must request");
+
+    let path = full_snapshot_request_path(dir.path());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("must chmod");
+    if std::fs::read(&path).is_ok() {
+        // Running as root: the mode does not keep us out.
+        return;
+    }
+
+    assert_eq!(buf.full_snapshot_request(), None);
 }

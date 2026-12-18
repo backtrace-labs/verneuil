@@ -1111,6 +1111,16 @@ fn force_full_snapshot(spool_path: &Path, source: &Path) {
         clear_version_id(&file)
     }
 
+    // First, and above all, leave a request that the next snapshot
+    // start from scratch.  Every snapshot that starts while it is
+    // pending honours it before anything else, whatever happens to
+    // the steps below.  If the request itself cannot be written, only
+    // those steps remain, and they are weaker than they look: once
+    // the cleared version id is re-stamped, a surviving staged
+    // manifest would be rescanned against rather than discarded.
+    drop_result!(replication_buffer::request_full_snapshot(spool_path),
+                 e => chain_error!(e, "failed to request a full snapshot", ?spool_path));
+
     // Mess with the sqlite file's version id if we can.
     drop_result!(reset_db_file_id(source),
                  e => chain_error!(e, "failed to clear version id", ?source));
@@ -2466,4 +2476,28 @@ impl CopierBackend {
             }
         }
     }
+}
+
+/// The repair path must leave a full snapshot request behind, along
+/// with its older steps: that request is what the tracker honours
+/// before reusing anything from a staged manifest.
+#[test]
+fn test_force_full_snapshot_requests_a_full_snapshot() {
+    let dir = tempfile::tempdir().expect("must create temp dir");
+    let db = dir.path().join("db");
+    std::fs::write(&db, b"not really a database").expect("must write db");
+    let spool = dir.path().join("spool");
+    std::fs::create_dir(&spool).expect("must create spool");
+
+    let buf = crate::replication_buffer::ReplicationBuffer::new_for_test(spool.clone());
+    buf.ensure_staging_dir(
+        &crate::replication_target::ReplicationTargetList {
+            replication_targets: Vec::new(),
+        },
+        /*overwrite_meta=*/ false,
+    );
+    assert_eq!(buf.full_snapshot_request(), None);
+
+    force_full_snapshot(&spool, &db);
+    assert!(buf.full_snapshot_request().is_some());
 }

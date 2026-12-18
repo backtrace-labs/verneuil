@@ -22,6 +22,7 @@ use crate::manifest_schema::update_version_id;
 use crate::manifest_schema::BundledChunk;
 use crate::manifest_schema::Manifest;
 use crate::manifest_schema::ManifestV1;
+use crate::replication_buffer::FullSnapshotRequest;
 use crate::replication_buffer::ReplicationBuffer;
 use crate::result::Result;
 
@@ -248,8 +249,17 @@ enum CurrentManifest {
     UpToDate,
     // Snapshot from scratch.
     Desync,
+    // Snapshot from scratch because the copier asked for it
+    // (`replication_buffer::request_full_snapshot`), then clear that
+    // request.
+    Requested(FullSnapshotRequest),
     // Use the previous manifest as an initial snapshot.
     Initial(Manifest, Option<Arc<Chunk>>),
+    // The previous manifest does not describe the db file, so read
+    // and fingerprint every chunk as for `Desync`, but stage only the
+    // chunks whose fingerprint differs from the previous manifest's.
+    // See `may_rescan_against`.
+    Rescan(Manifest, Option<Arc<Chunk>>),
 }
 
 // This impl block has all the snapshot update logic.
@@ -262,11 +272,24 @@ enum CurrentManifest {
 impl Tracker {
     /// Loads the current manifest and figures out what to do with it.
     fn judge_current_manifest(&self, version_id: &[u8]) -> CurrentManifest {
-        let mut current_manifest: Option<(Manifest, Option<Arc<Chunk>>)> = self
+        // A pending request for a full snapshot overrides everything
+        // below: the staged manifest may name chunks that are gone,
+        // so we must not reuse anything from it, not even when it
+        // looks up to date.
+        if let Some(request) = self.buffer.full_snapshot_request() {
+            tracing::info!(path=?self.path, "snapshotting from scratch, as requested");
+            return CurrentManifest::Requested(request);
+        }
+
+        let current_manifest: Option<(Manifest, Option<Arc<Chunk>>)> = self
             .read_current_manifest()
             .map_err(|e| chain_info!(e, "failed to read staged manifest file"))
             .ok()
             .flatten();
+        // Whether `current_manifest` describes the db file, as a base
+        // to diff against.  When it doesn't, we may still rescan
+        // against it.
+        let mut trusted = true;
 
         // If we're snapshotting after a write, we always want to go
         // through the whole process.  We made some changes, let's
@@ -328,7 +351,7 @@ impl Tracker {
 
             // If the manifest isn't up to date, we can't use it.
             if !up_to_date {
-                current_manifest = None;
+                trusted = false;
             }
         } else {
             // If we're doing this opportunistically (not after a write)
@@ -346,23 +369,101 @@ impl Tracker {
             // If we think there's work to do after a read
             // transaction, assume the worst, and rebuild
             // the snapshot from scratch.
-            current_manifest = None;
+            trusted = false;
         }
 
         match current_manifest {
             None => CurrentManifest::Desync,
-            Some((manifest, base)) => CurrentManifest::Initial(manifest, base),
+            Some((manifest, base)) if trusted => CurrentManifest::Initial(manifest, base),
+            Some((manifest, base)) if self.may_rescan_against(&manifest, version_id) => {
+                CurrentManifest::Rescan(manifest, base)
+            }
+            Some(_) => CurrentManifest::Desync,
         }
+    }
+
+    /// Determines whether a snapshot that cannot trust the staged
+    /// `manifest` to describe the db file may still use its
+    /// fingerprints to decide which chunks to stage.
+    ///
+    /// Without this, losing track of the db file -- its version id no
+    /// longer matching the staged manifest's, for whatever reason --
+    /// meant re-staging every chunk, and the copier then handling them
+    /// all, even when the file had barely changed: another process
+    /// writing without the VFS, a crash between commit and publish, a
+    /// connection's first snapshot after the file was touched.  A
+    /// rescan still reads and fingerprints every chunk, since nothing
+    /// tells us which ones changed, but stages only those whose
+    /// fingerprint differs from the staged manifest's.
+    /// `snapshot_chunks` already does exactly that when its scrub
+    /// finds a chunk that disagrees with the base.
+    ///
+    /// That is sound because of what a staged manifest guarantees:
+    /// every chunk it names is still staged, already handed to the
+    /// copier, or already uploaded -- barring a race between
+    /// concurrent snapshots of the same db, which the incremental path
+    /// is exposed to just the same (see `snapshot_file_contents`).
+    /// Chunk GC only ever runs right after publishing a manifest:
+    /// `maybe_partial_gc` keeps every
+    /// chunk that manifest names, and `full_gc` only runs once
+    /// `prepare_ready_buffer` has hard-linked them into a ready buffer
+    /// for the copier, which deletes chunks only after uploading
+    /// them.  A rescan that reuses one of those fingerprints therefore
+    /// refers to a chunk readers can find, exactly as an incremental
+    /// snapshot does.
+    ///
+    /// The exception is the copier's repair path.  When it finds
+    /// replicated chunks missing, the fix is to re-stage everything,
+    /// and reusing fingerprints would republish the missing chunks'
+    /// names without the chunks.  `copier::force_full_snapshot` leaves
+    /// an explicit request for that, which `judge_current_manifest`
+    /// honours before it ever gets here; it also clears the db file's
+    /// version id, so an empty id is refused here too, as a second
+    /// line.  The request is what makes this sound: the empty id alone
+    /// is not, since anything that stamps a fresh id (another
+    /// connection's write, say) erases it, and without xattrs the id
+    /// is never empty in the first place.
+    fn may_rescan_against(&self, manifest: &Manifest, version_id: &[u8]) -> bool {
+        if version_id.is_empty()
+            || (self.backing_file_state == MutationState::Dirty
+                && self.previous_version_id.is_empty())
+        {
+            return false;
+        }
+
+        // A manifest without a usable chunk list has nothing to offer.
+        let v1 = match &manifest.v1 {
+            Some(v1) if v1.chunks.len() % 2 == 0 => v1,
+            _ => return false,
+        };
+
+        // Nor does one published without a version id: that is what a
+        // snapshot that honoured a full snapshot request, or started
+        // from a cleared id, publishes, and the full pass that follows
+        // it is the cheap second chance for anything that pass raced
+        // with (a concurrent snapshot's GC, say).
+        if v1.version_id.is_empty() {
+            return false;
+        }
+
+        tracing::info!(path=?self.path, staged_version_id=?v1.version_id, ?version_id,
+                       "rescanning the db file against the staged manifest");
+        true
     }
 
     /// Snapshots all the 64KB chunks in the tracked file, and returns
     /// the file's size as well, a list of chunk fingerprints, a list
     /// of bundled chunks for the manifest, and the number of chunks
     /// that were actually snapshotted.
+    ///
+    /// When `rescan` is true, `base` is only a hint: every chunk is
+    /// read and compared against it, and only those that differ are
+    /// staged (see `may_rescan_against`).
     #[instrument(skip(self, base), err)]
     fn snapshot_chunks(
         &self,
         base: Option<Vec<Fingerprint>>,
+        rescan: bool,
     ) -> Result<(u64, Vec<Fingerprint>, Vec<BundledChunk>, usize)> {
         use rand::Rng;
         let mut rng = rand::thread_rng();
@@ -413,6 +514,10 @@ impl Tracker {
             backfill_begin = 0;
             Vec::with_capacity(num_chunks as usize)
         };
+
+        if rescan {
+            backfill_begin = 0;
+        }
 
         // And make sure list's size matches the file's.
         chunk_fprints.resize(num_chunks as usize, Fingerprint::new(0, 0));
@@ -551,6 +656,7 @@ impl Tracker {
         header_fprint: Fingerprint,
         version_id: Vec<u8>,
         current_manifest: Option<(Manifest, Option<Arc<Chunk>>)>,
+        rescan: bool,
     ) -> Result<(usize, Vec<Fingerprint>, Option<Fingerprint>)> {
         use std::os::unix::fs::MetadataExt;
 
@@ -585,7 +691,8 @@ impl Tracker {
         // Try to get an initial list of chunks to work off.
         let base_fprints = Self::base_chunk_fprints(current_manifest.as_ref().map(|x| &x.0));
 
-        let (len, mut chunks, bundled_chunks, mut copied) = self.snapshot_chunks(base_fprints)?;
+        let (len, mut chunks, bundled_chunks, mut copied) =
+            self.snapshot_chunks(base_fprints, rescan)?;
 
         let (ctime, ctime_ns) = match self.file.metadata() {
             Ok(meta) => (meta.ctime(), meta.ctime_nsec() as i32),
@@ -724,12 +831,21 @@ impl Tracker {
                          e => chain_warn!(e, "failed to force populate version xattr", path=?self.path));
         }
 
-        let current_manifest: Option<(Manifest, Option<Arc<Chunk>>)> =
+        let mut honoured_request = None;
+        let (current_manifest, rescan): (Option<(Manifest, Option<Arc<Chunk>>)>, bool) =
             match self.judge_current_manifest(&version_id) {
                 CurrentManifest::UpToDate => return Ok(()),
-                CurrentManifest::Desync => None,
-                CurrentManifest::Initial(manifest, base) => Some((manifest, base)),
+                CurrentManifest::Desync => (None, false),
+                CurrentManifest::Requested(request) => {
+                    honoured_request = Some(request);
+                    (None, false)
+                }
+                CurrentManifest::Initial(manifest, base) => (Some((manifest, base)), false),
+                CurrentManifest::Rescan(manifest, base) => (Some((manifest, base)), true),
             };
+
+        #[cfg(test)]
+        tests::run_after_judging_hook();
 
         // We don't *have* to overwrite the .metadata file, but we
         // should create it if it's missing: without that file, the
@@ -739,8 +855,33 @@ impl Tracker {
 
         // Publish an updated snapshot, and remember the chunks we
         // care about.
+        //
+        // A snapshot that honours a full snapshot request publishes
+        // without a version id, whatever the file's is, so that the
+        // next snapshot rebuilds from scratch once more (see below).
+        let version_id = if honoured_request.is_some() {
+            Vec::new()
+        } else {
+            version_id
+        };
         let (copied, chunks, base_chunk) =
-            self.stage_new_snapshot(header_fprint, version_id, current_manifest)?;
+            self.stage_new_snapshot(header_fprint, version_id, current_manifest, rescan)?;
+
+        // Every chunk is now staged afresh, and the staged manifest
+        // names only those, so this snapshot did what the request
+        // asked.  That is not quite a guarantee that every chunk
+        // reaches the copier: a concurrent snapshot that judged the
+        // staged manifest before the request appeared, and so did not
+        // stage the missing chunks, can still garbage collect ours
+        // before we link them into a ready buffer.  That race predates
+        // the request.  If we publish last, our manifest has no
+        // version id, so the next snapshot starts from scratch again
+        // (`may_rescan_against` refuses it) and re-stages the chunk;
+        // if the other snapshot publishes last, only the copier's next
+        // patrol of that chunk finds it missing and asks again.
+        if let Some(request) = honoured_request {
+            self.buffer.clear_full_snapshot_request(&request);
+        }
 
         let published = self.maybe_update_ready_buffer(&chunks)?;
 
@@ -773,5 +914,487 @@ impl Tracker {
         #[cfg(feature = "test_validate_writes")]
         self.compare_snapshot().expect("snapshots must match");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    thread_local! {
+        /// Runs once, right after the next snapshot on this thread has
+        /// judged the staged manifest: lets a test change the world
+        /// between that decision and what follows from it.
+        static AFTER_JUDGING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn run_after_judging_hook() {
+        if let Some(hook) = AFTER_JUDGING.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    fn after_judging(hook: impl FnOnce() + 'static) {
+        AFTER_JUDGING.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    use super::super::MutationState;
+    use super::super::Tracker;
+    use super::super::SNAPSHOT_GRANULARITY;
+    use crate::manifest_schema::fingerprint_file_chunk;
+    use crate::replication_buffer::fingerprint_chunk_name;
+    use crate::replication_buffer::ReplicationBuffer;
+    use crate::replication_target::ReplicationTargetList;
+    use std::os::unix::fs::FileExt;
+
+    /// Chunks with distinct, non-zero content at the start of the db:
+    /// chunks of zeroes are well known to the loader and never staged.
+    const REAL_CHUNKS: u64 = 8;
+
+    /// Size of the test db, in chunks: past the base-chunk threshold,
+    /// so the staged chunk list is xor-differenced, as for any large
+    /// database.
+    const DB_CHUNKS: u64 = 320;
+
+    /// Builds a `Tracker` over a sparse db file of `DB_CHUNKS` chunks
+    /// in `dir`, with a header real enough for
+    /// `fingerprint_sqlite_header`.  `init` truncates and stamps the
+    /// file; pass false for a second connection to an existing
+    /// database (and spool directory), as after a restart.
+    fn test_tracker(dir: &tempfile::TempDir, init: bool) -> Tracker {
+        use std::collections::BTreeMap;
+        use std::mem::ManuallyDrop;
+        use std::sync::atomic::AtomicU64;
+
+        let db_path = dir.path().join("db");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(init)
+            .open(&db_path)
+            .expect("must open db");
+        if init {
+            file.set_len(DB_CHUNKS * SNAPSHOT_GRANULARITY)
+                .expect("must size db");
+            file.write_all_at(&[0x5au8; 256], 0)
+                .expect("must write header");
+        }
+
+        Tracker {
+            file: ManuallyDrop::new(file),
+            path: db_path,
+            buffer: ReplicationBuffer::new_for_test(dir.path().to_owned()),
+            copier: crate::copier::Copier::get_global_copier(),
+            replication_targets: ReplicationTargetList {
+                replication_targets: Vec::new(),
+            },
+            chunk_counter: AtomicU64::new(0),
+            cached_uuid: None,
+            dirty_chunks: BTreeMap::new(),
+            backing_file_state: MutationState::Unknown,
+            previous_version_id: Vec::new(),
+            recent_base_chunk: None,
+        }
+    }
+
+    /// A fresh database with `REAL_CHUNKS` chunks of content, snapshotted.
+    fn snapshotted_tracker(dir: &tempfile::TempDir) -> Tracker {
+        let mut tracker = test_tracker(dir, /*init=*/ true);
+        for i in 0..REAL_CHUNKS {
+            tracker
+                .file
+                .write_all_at(&[0x30u8 + i as u8; 4096], i * SNAPSHOT_GRANULARITY)
+                .expect("must write");
+            tracker.flag_write(std::ptr::null(), i * SNAPSHOT_GRANULARITY, 4096);
+        }
+        tracker.snapshot().expect("first snapshot must succeed");
+
+        // The premise of `staged_real_chunks` as an oracle: the first
+        // snapshot published a ready buffer, and `full_gc` took every
+        // real chunk back out of "staging/chunks".
+        assert_eq!(staged_real_chunks(&tracker), Vec::<u64>::new());
+        tracker
+    }
+
+    /// Returns which of the first `REAL_CHUNKS` chunks of the db file,
+    /// by index, have a file in "staging/chunks" right now.
+    ///
+    /// By name rather than by count: a snapshot may also stage a fresh
+    /// base chunk and GC the old one, at random under
+    /// `test_random_chunk_action`, which makes counts ambiguous.
+    fn staged_real_chunks(tracker: &Tracker) -> Vec<u64> {
+        let names: std::collections::HashSet<String> =
+            std::fs::read_dir(tracker.buffer.staged_chunk_directory())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+        let mut buf = vec![0u8; SNAPSHOT_GRANULARITY as usize];
+        (0..REAL_CHUNKS)
+            .filter(|i| {
+                tracker
+                    .file
+                    .read_exact_at(&mut buf, i * SNAPSHOT_GRANULARITY)
+                    .expect("must read");
+                names.contains(&fingerprint_chunk_name(&fingerprint_file_chunk(&buf)))
+            })
+            .collect()
+    }
+
+    /// Changes chunk `index` and the header behind Verneuil's back, as
+    /// a process writing without the VFS would: the version id moves,
+    /// and no tracker knows which chunks changed.
+    fn write_behind_verneuils_back(tracker: &Tracker, index: u64) {
+        tracker
+            .file
+            .write_all_at(&[0xc3u8; 4096], index * SNAPSHOT_GRANULARITY)
+            .expect("must write");
+        tracker
+            .file
+            .write_all_at(&[0x70 + index as u8; 4], 24) // sqlite's file change counter
+            .expect("must write");
+    }
+
+    /// Writes chunk `index` through the tracker, as a write transaction
+    /// in the VFS would.
+    fn write_through_tracker(tracker: &mut Tracker, index: u64) {
+        tracker.note_exclusive_lock();
+        tracker
+            .file
+            .write_all_at(&[0xe0 + index as u8; 4096], index * SNAPSHOT_GRANULARITY)
+            .expect("must write");
+        tracker.flag_write(std::ptr::null(), index * SNAPSHOT_GRANULARITY, 4096);
+    }
+
+    /// Asserts that the staged manifest describes the db file exactly:
+    /// every fingerprint a reader gets back matches the file's contents.
+    fn assert_staged_manifest_matches_file(tracker: &Tracker) {
+        let (manifest, _) = tracker
+            .read_current_manifest()
+            .expect("must read")
+            .expect("must have a staged manifest");
+        let v1 = manifest.v1.expect("must have v1");
+        assert_eq!(v1.chunks.len() as u64, 2 * DB_CHUNKS);
+
+        let mut buf = vec![0u8; SNAPSHOT_GRANULARITY as usize];
+        for i in 0..DB_CHUNKS {
+            tracker
+                .file
+                .read_exact_at(&mut buf, i * SNAPSHOT_GRANULARITY)
+                .expect("must read");
+            let expected = fingerprint_file_chunk(&buf);
+            let i = i as usize;
+            assert_eq!(
+                (v1.chunks[2 * i], v1.chunks[2 * i + 1]),
+                (expected.hash[0], expected.hash[1]),
+                "chunk {}",
+                i
+            );
+        }
+    }
+
+    /// Losing track of the db file -- its version id no longer
+    /// matching the staged manifest's -- used to mean re-staging every
+    /// chunk.  A rescan reads them all, but stages only the one that
+    /// changed, and the manifest it publishes must still describe the
+    /// file exactly, chunk for chunk.
+    ///
+    /// Runs under `no_xattr` too: the version id is then the header's
+    /// fingerprint, which the write behind our back also moves.
+    #[test]
+    fn a_rescan_stages_only_what_changed() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let tracker = snapshotted_tracker(&dir);
+        write_behind_verneuils_back(&tracker, 3);
+
+        // A fresh connection: no idea what changed, only a staged
+        // manifest that no longer matches the file.
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        let version_id = crate::manifest_schema::extract_version_id(
+            &cold.file,
+            crate::manifest_schema::fingerprint_sqlite_header(&cold.file),
+            Vec::new(),
+        );
+        assert!(!version_id.is_empty());
+        assert!(matches!(
+            cold.judge_current_manifest(&version_id),
+            super::CurrentManifest::Rescan(..)
+        ));
+
+        cold.snapshot().expect("rescan snapshot must succeed");
+
+        // Only chunk 3 changed (chunk 0 is bundled, never staged).
+        // Without the rescan, chunks 1 through 7 would all be here.
+        assert_eq!(staged_real_chunks(&cold), vec![3]);
+        assert_staged_manifest_matches_file(&cold);
+    }
+
+    /// The same, from a write transaction: the writer's pre-write
+    /// version id no longer matches the staged manifest, because the
+    /// file changed behind our back before the transaction began.  The
+    /// snapshot must not trust the manifest as a base -- it would
+    /// never re-read the chunk changed behind our back -- but may
+    /// rescan against it.
+    #[test]
+    fn a_write_after_losing_track_rescans() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let mut tracker = snapshotted_tracker(&dir);
+        write_behind_verneuils_back(&tracker, 3);
+
+        write_through_tracker(&mut tracker, 5);
+        tracker.snapshot().expect("snapshot must succeed");
+
+        assert_eq!(staged_real_chunks(&tracker), vec![3, 5]);
+        assert_staged_manifest_matches_file(&tracker);
+    }
+
+    /// The copier repairs missing replicated chunks by asking for a
+    /// from-scratch snapshot (`copier::force_full_snapshot`).  That
+    /// request must win even over a staged manifest that is otherwise
+    /// perfectly usable -- up to date, even -- and be cleared once
+    /// honoured.
+    #[test]
+    fn a_full_snapshot_request_restages_everything() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let tracker = snapshotted_tracker(&dir);
+        crate::replication_buffer::request_full_snapshot(dir.path()).expect("must request");
+
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        assert!(cold.buffer.full_snapshot_request().is_some());
+        cold.snapshot().expect("snapshot must succeed");
+
+        // Every chunk but the bundled chunk 0, though nothing changed.
+        assert_eq!(
+            staged_real_chunks(&cold),
+            (1..REAL_CHUNKS).collect::<Vec<_>>()
+        );
+        assert_staged_manifest_matches_file(&cold);
+        assert_eq!(cold.buffer.full_snapshot_request(), None);
+
+        // It published without a version id, so the next snapshot
+        // rebuilds from scratch once more, even though the file's id
+        // never changed.
+        let version_id = crate::manifest_schema::extract_version_id(
+            &cold.file,
+            crate::manifest_schema::fingerprint_sqlite_header(&cold.file),
+            Vec::new(),
+        );
+        assert!(!version_id.is_empty());
+        assert!(matches!(
+            cold.judge_current_manifest(&version_id),
+            super::CurrentManifest::Desync
+        ));
+
+        // And, once honoured, snapshots go back to normal.
+        drop(tracker);
+        write_through_tracker(&mut cold, 2);
+        cold.snapshot().expect("snapshot must succeed");
+        assert_staged_manifest_matches_file(&cold);
+    }
+
+    /// A request that appears while a snapshot is already under way --
+    /// after it has judged the staged manifest -- was not honoured by
+    /// that snapshot, so it must not be cleared by it either.
+    #[test]
+    fn a_request_made_mid_snapshot_survives_it() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let mut tracker = snapshotted_tracker(&dir);
+
+        let spool = dir.path().to_owned();
+        after_judging(move || {
+            crate::replication_buffer::request_full_snapshot(&spool).expect("must request")
+        });
+        write_through_tracker(&mut tracker, 2);
+        tracker.snapshot().expect("snapshot must succeed");
+
+        assert!(
+            tracker.buffer.full_snapshot_request().is_some(),
+            "the request must survive the snapshot that started before it"
+        );
+
+        // The next snapshot honours it.
+        write_through_tracker(&mut tracker, 4);
+        tracker.snapshot().expect("snapshot must succeed");
+        assert_eq!(tracker.buffer.full_snapshot_request(), None);
+        assert_eq!(
+            staged_real_chunks(&tracker),
+            (1..REAL_CHUNKS).collect::<Vec<_>>()
+        );
+    }
+
+    /// The snapshot that honours a request clears that request, not a
+    /// newer one that the copier made while it was under way.
+    #[test]
+    fn honouring_a_request_spares_a_newer_one() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let tracker = snapshotted_tracker(&dir);
+        crate::replication_buffer::request_full_snapshot(dir.path()).expect("must request");
+        drop(tracker);
+
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        let honoured = cold
+            .buffer
+            .full_snapshot_request()
+            .expect("must see the request");
+        let spool = dir.path().to_owned();
+        after_judging(move || {
+            crate::replication_buffer::request_full_snapshot(&spool).expect("must request")
+        });
+        cold.snapshot().expect("snapshot must succeed");
+
+        let left = cold
+            .buffer
+            .full_snapshot_request()
+            .expect("the newer request must survive");
+        assert_ne!(left, honoured);
+    }
+
+    /// A request is only cleared once a from-scratch snapshot has
+    /// actually been staged: if honouring it fails partway, it stays
+    /// for the next attempt.
+    #[test]
+    fn a_request_survives_a_failed_attempt_to_honour_it() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let tracker = snapshotted_tracker(&dir);
+        crate::replication_buffer::request_full_snapshot(dir.path()).expect("must request");
+        drop(tracker);
+
+        // Make staging chunks fail: their scratch directory becomes a
+        // plain file.
+        let scratch = dir.path().join("staging").join("scratch");
+        let broken = scratch.clone();
+        after_judging(move || {
+            std::fs::remove_dir_all(&broken).expect("must remove scratch");
+            std::fs::write(&broken, b"not a directory").expect("must break scratch");
+        });
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        assert!(cold.snapshot().is_err(), "staging must fail");
+        assert!(
+            cold.buffer.full_snapshot_request().is_some(),
+            "a request must survive a failed attempt to honour it"
+        );
+
+        // Once staging works again, the next snapshot honours it.
+        std::fs::remove_file(&scratch).expect("must unbreak scratch");
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        cold.snapshot().expect("snapshot must succeed");
+        assert_eq!(cold.buffer.full_snapshot_request(), None);
+        assert_eq!(
+            staged_real_chunks(&cold),
+            (1..REAL_CHUNKS).collect::<Vec<_>>()
+        );
+    }
+
+    /// What the request is for: the copier's other repair step,
+    /// clearing the version id, is erased by anything that stamps a
+    /// fresh one -- here, a write through a connection without a
+    /// tracker, as `vfs_ops` does -- while the stale manifest survives
+    /// (the copier failed to delete it, or had not got there yet).  An
+    /// empty id is then no longer there to refuse the rescan; the
+    /// request still is.
+    #[test]
+    fn a_full_snapshot_request_survives_a_fresh_version_id() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let tracker = snapshotted_tracker(&dir);
+        crate::replication_buffer::request_full_snapshot(dir.path()).expect("must request");
+        crate::manifest_schema::clear_version_id(&tracker.file).expect("must clear");
+        write_behind_verneuils_back(&tracker, 3);
+        crate::manifest_schema::update_version_id(&tracker.file, None).expect("must stamp");
+
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        cold.snapshot().expect("snapshot must succeed");
+
+        assert_eq!(
+            staged_real_chunks(&cold),
+            (1..REAL_CHUNKS).collect::<Vec<_>>()
+        );
+        assert_staged_manifest_matches_file(&cold);
+    }
+
+    /// A from-scratch snapshot publishes its manifest without a version
+    /// id, and the next snapshot must not rescan against that: the
+    /// full pass that follows is the second chance for whatever the
+    /// first one raced with.
+    // Not under `no_xattr`, where clearing the version id is a no-op.
+    #[cfg(not(feature = "no_xattr"))]
+    #[test]
+    fn a_manifest_published_without_a_version_id_is_not_rescanned() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let tracker = snapshotted_tracker(&dir);
+        crate::manifest_schema::clear_version_id(&tracker.file).expect("must clear");
+
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        cold.snapshot().expect("snapshot must succeed");
+        let (manifest, _) = cold
+            .read_current_manifest()
+            .expect("must read")
+            .expect("must have a staged manifest");
+        assert!(manifest.v1.expect("must have v1").version_id.is_empty());
+
+        // The file then changes behind our back: without the empty id,
+        // this would be a rescan.
+        write_behind_verneuils_back(&cold, 3);
+        crate::manifest_schema::update_version_id(&cold.file, None).expect("must stamp");
+        let cold = test_tracker(&dir, /*init=*/ false);
+        let version_id = crate::manifest_schema::extract_version_id(
+            &cold.file,
+            crate::manifest_schema::fingerprint_sqlite_header(&cold.file),
+            Vec::new(),
+        );
+        assert!(!version_id.is_empty());
+        assert!(matches!(
+            cold.judge_current_manifest(&version_id),
+            super::CurrentManifest::Desync
+        ));
+    }
+
+    /// Without a request, a cleared version id alone must still keep
+    /// the stale manifest from being rescanned against, as a second
+    /// line behind the request.
+    // Not under `no_xattr`, where clearing the version id is a no-op.
+    #[cfg(not(feature = "no_xattr"))]
+    #[test]
+    fn a_cleared_version_id_still_restages_everything() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let tracker = snapshotted_tracker(&dir);
+        crate::manifest_schema::clear_version_id(&tracker.file).expect("must clear");
+
+        let mut cold = test_tracker(&dir, /*init=*/ false);
+        assert!(
+            matches!(cold.read_current_manifest(), Ok(Some(_))),
+            "the stale manifest must still be there"
+        );
+        cold.snapshot().expect("snapshot must succeed");
+
+        // Every chunk but the bundled chunk 0.
+        assert_eq!(
+            staged_real_chunks(&cold),
+            (1..REAL_CHUNKS).collect::<Vec<_>>()
+        );
+    }
+
+    /// The same for a write transaction that began on a cleared id:
+    /// its pre-write version id is empty, and that too must refuse the
+    /// rescan.
+    // Not under `no_xattr`, where clearing the version id is a no-op.
+    #[cfg(not(feature = "no_xattr"))]
+    #[test]
+    fn a_write_from_a_cleared_version_id_restages_everything() {
+        let dir = tempfile::tempdir().expect("must create temp dir");
+        let mut tracker = snapshotted_tracker(&dir);
+        crate::manifest_schema::clear_version_id(&tracker.file).expect("must clear");
+
+        write_through_tracker(&mut tracker, 2);
+        assert!(tracker.previous_version_id.is_empty());
+        tracker.snapshot().expect("snapshot must succeed");
+
+        assert_eq!(
+            staged_real_chunks(&tracker),
+            (1..REAL_CHUNKS).collect::<Vec<_>>()
+        );
     }
 }
