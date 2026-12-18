@@ -1411,10 +1411,12 @@ impl ReplicationBuffer {
         use prost::Message;
         use std::io::Write;
 
-        let mut encoded = Vec::<u8>::new();
-        manifest
-            .encode(&mut encoded)
-            .map_err(|e| chain_error!(e, "failed to serialize manifest proto", ?manifest))?;
+        // Sized up front: the manifest is linear in the size of the
+        // database, and growing the buffer by doubling showed up in
+        // profiles as reallocs plus the kernel zeroing fresh pages.
+        // Encoding into a `Vec` cannot run out of capacity, so unlike
+        // `encode` this cannot fail.
+        let encoded = manifest.encode_to_vec();
 
         let (temp, mut target) = create_scratch_file(self.spooling_directory.clone())?;
         temp.as_file().write_all(&encoded).map_err(|e| {
