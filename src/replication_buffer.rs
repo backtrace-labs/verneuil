@@ -140,7 +140,9 @@
 //! Combined with the RCU approach for the "ready" directory, we can
 //! guarantee progress both when `Tracker`s are idle, and when they're
 //! constantly churning.
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::File;
 use std::fs::Permissions;
 use std::io::ErrorKind;
@@ -1031,9 +1033,121 @@ pub(crate) fn fingerprint_chunk_name(fprint: &Fingerprint) -> String {
     )
 }
 
+/// Lists the staged chunk directory `dir` into an index of the chunk
+/// files we could have written there -- those named exactly
+/// `fingerprint_chunk_name` of some fingerprint -- each marked not
+/// live, for `mark_live_staged_chunks`.  Every other name in `dir` is
+/// passed to `other` instead, as the listing goes.
+/// An entry that cannot be read fails the whole listing.
+///
+/// This and `mark_live_staged_chunks` are how `prepare_ready_buffer`
+/// finds the live staged chunks, instead of building a set of every
+/// live chunk's name: `live` is a manifest's whole chunk list -- one
+/// entry per 64KB of database, so millions on a large one -- and that
+/// set cost a heap-allocated, hex-formatted `String` per chunk, on
+/// every snapshot, while the committing connection still holds its
+/// (shared) lock on the database and so keeps other writers out.  The
+/// staging directory usually holds only what changed since the copier
+/// last caught up, so we index it instead, and scan `live` once
+/// against the index.  The index is a hash map entry per staged chunk
+/// (a fingerprint and a flag: some 25 to 50 bytes, with the table's
+/// slack, and about twice that briefly while it grows), built while
+/// streaming the listing, so even a staging directory as large as the
+/// live list -- a first snapshot of a large database, or a copier that
+/// has fallen behind -- costs less, in time and in memory, than the
+/// name set did.  The staging directory can briefly be larger than the
+/// live list, right after the database shrinks; the index is then
+/// larger than the name set would have been, but no larger than the
+/// one built for the previous, larger list.  (`gc_chunks` goes the
+/// other way; see there.)
+fn index_staged_chunks(
+    dir: &Path,
+    mut other: impl FnMut(OsString),
+) -> Result<HashMap<Fingerprint, bool>> {
+    let mut index = HashMap::new();
+
+    for entry in
+        std::fs::read_dir(dir).map_err(|e| chain_error!(e, "failed to list staged chunks", ?dir))?
+    {
+        match entry {
+            Ok(entry) => index_staged_chunk_name(&mut index, entry.file_name(), &mut other),
+            Err(e) => return Err(chain_error!(e, "failed to read chunk direntry", ?dir)),
+        }
+    }
+
+    Ok(index)
+}
+
+/// Adds `name` to `index` if it is the canonical name of a chunk file,
+/// and passes it to `other` otherwise.
+fn index_staged_chunk_name(
+    index: &mut HashMap<Fingerprint, bool>,
+    name: OsString,
+    other: &mut impl FnMut(OsString),
+) {
+    match name.to_str().and_then(canonical_chunk_name_fingerprint) {
+        Some(fprint) => {
+            index.insert(fprint, false);
+        }
+        None => other(name),
+    }
+}
+
+/// Marks every staged chunk in `index` that `live` names as live.
+fn mark_live_staged_chunks(index: &mut HashMap<Fingerprint, bool>, live: &[Fingerprint]) {
+    if index.is_empty() {
+        return;
+    }
+
+    for fprint in live {
+        if let Some(flag) = index.get_mut(fprint) {
+            *flag = true;
+        }
+    }
+}
+
+/// Converts `name` to a fingerprint if and only if `name` is exactly
+/// `fingerprint_chunk_name` of that fingerprint.
+///
+/// Stricter than `chunk_name_fingerprint`, which also accepts names we
+/// never write (upper-case hex, a leading `+`, any separator of the
+/// right length), and allocates nothing: two runs of 16 lower-case
+/// hex digits around `CHUNK_HASH_SEPARATOR`, which is what
+/// `{:016x}` produces.  Staged chunk directories are writable by
+/// anyone (0777), so whatever is in them is parsed defensively.
+fn canonical_chunk_name_fingerprint(name: &str) -> Option<Fingerprint> {
+    const DIGITS: usize = 16;
+    let separator = CHUNK_HASH_SEPARATOR.as_bytes();
+    let bytes = name.as_bytes();
+
+    if bytes.len() != 2 * DIGITS + separator.len() {
+        return None;
+    }
+
+    let (hash, rest) = bytes.split_at(DIGITS);
+    let (sep, secondary) = rest.split_at(separator.len());
+    let lower_hex = |digits: &[u8]| {
+        digits
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+
+    if sep != separator || !lower_hex(hash) || !lower_hex(secondary) {
+        return None;
+    }
+
+    // Safe to unwrap: both runs are ASCII hex digits, so valid UTF-8
+    // and valid base-16 numbers that fit in 64 bits.
+    let parse =
+        |digits: &[u8]| u64::from_str_radix(std::str::from_utf8(digits).unwrap(), 16).unwrap();
+    Some(Fingerprint::new(parse(hash), parse(secondary)))
+}
+
 /// Converts a potential chunk name back to a fingerprint.
 pub(crate) fn chunk_name_fingerprint(name: &str) -> Option<Fingerprint> {
-    if name.len() != (2 * 16) + CHUNK_HASH_SEPARATOR.len() {
+    // Byte offsets: a multi-byte character straddling one would make
+    // the slices below panic, so rule those out first.
+    if name.len() != (2 * 16) + CHUNK_HASH_SEPARATOR.len() || !name.is_ascii() {
         return None;
     }
 
@@ -1556,8 +1670,6 @@ impl ReplicationBuffer {
     pub fn prepare_ready_buffer(&self, chunks: &[Fingerprint]) -> Result<TempDir> {
         use tempfile::Builder;
 
-        let live: HashSet<String> = chunks.iter().map(fingerprint_chunk_name).collect();
-
         let mut staging = self.spooling_directory.clone();
         staging.push(STAGING);
 
@@ -1606,37 +1718,35 @@ impl ReplicationBuffer {
             |e| chain_error!(e, "failed to set temporary chunks dir permissions", dir=?temp_path),
         )?;
 
-        for file in std::fs::read_dir(&staging)
-            .map_err(|e| chain_error!(e, "failed to list staged chunks", ?staging))?
-        {
-            if let Some(name) = file
-                .map_err(|e| chain_error!(e, "failed to read chunk direntry"))?
-                .file_name()
-                .to_str()
-            {
-                if live.contains(name) {
-                    staging.push(name);
-                    temp_path.push(name);
-
-                    // Attempt to hard-link the chunk.  It's ok if
-                    // this fails because the file does not exist
-                    // anymore: we expect copiers to come in and
-                    // opportunistically publish chunks.
-                    //
-                    // We could also get a `NotFound` error if some
-                    // path component is missing in `staging` or in
-                    // `temp_path`; if that happens, we will fail
-                    // downstream, when linking the meta files.
-                    match std::fs::hard_link(&staging, &temp_path) {
-                        Ok(_) => {}
-                        Err(error) if error.kind() == ErrorKind::NotFound => {}
-                        Err(err) => return Err(chain_error!(err, "failed to link ready chunk")),
-                    }
-
-                    temp_path.pop();
-                    staging.pop();
-                }
+        // Anything not named like a chunk we staged is never live.
+        let mut staged = index_staged_chunks(&staging, drop)?;
+        mark_live_staged_chunks(&mut staged, chunks);
+        for (fprint, live) in staged {
+            if !live {
+                continue;
             }
+
+            let name = fingerprint_chunk_name(&fprint);
+            staging.push(&name);
+            temp_path.push(&name);
+
+            // Attempt to hard-link the chunk.  It's ok if this fails
+            // because the file does not exist anymore: we expect
+            // copiers to come in and opportunistically publish
+            // chunks.
+            //
+            // We could also get a `NotFound` error if some path
+            // component is missing in `staging` or in `temp_path`;
+            // if that happens, we will fail downstream, when linking
+            // the meta files.
+            match std::fs::hard_link(&staging, &temp_path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(chain_error!(err, "failed to link ready chunk")),
+            }
+
+            temp_path.pop();
+            staging.pop();
         }
 
         temp_path.pop();
@@ -1710,35 +1820,44 @@ impl ReplicationBuffer {
     /// `chunks` list.
     #[instrument(skip(chunks), err)]
     pub fn gc_chunks(&self, chunks: &[Fingerprint]) -> Result<()> {
-        let live: HashSet<String> = chunks.iter().map(fingerprint_chunk_name).collect();
+        let mut dir = self.spooling_directory.clone();
+        dir.push(STAGING);
+        dir.push(CHUNKS);
 
-        let mut chunks = self.spooling_directory.clone();
-        chunks.push(STAGING);
-        chunks.push(CHUNKS);
-
-        for file in std::fs::read_dir(&chunks)
-            .map_err(|e| chain_error!(e, "failed to list staged chunks", ?chunks))?
-            .flatten()
-        {
-            if let Some(name) = file.file_name().to_str() {
-                if live.contains(name) {
-                    continue;
-                }
-            }
-
-            // Attempt to delete the file.  We don't guarantee
-            // anything except that we keep everyting in `chunks`,
-            // so eat failures, which could happen, e.g., with
-            // concurrent GCs.
-            chunks.push(file.file_name());
-            match std::fs::remove_file(&chunks) {
+        // Attempt to delete the file.  We don't guarantee anything
+        // except that we keep everyting in `chunks`, so eat failures,
+        // which could happen, e.g., with concurrent GCs.
+        let delete = |name: &std::ffi::OsStr| {
+            let path = dir.join(name);
+            match std::fs::remove_file(&path) {
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
-                    tracing::error!(%error, ?chunks, "failed to clean up stale chunk file")
+                    tracing::error!(%error, chunks=?path, "failed to clean up stale chunk file")
                 }
             }
-            chunks.pop();
+        };
+
+        // Unlike `prepare_ready_buffer`, index the live list, not the
+        // staging directory, and delete as the listing streams.  The
+        // most common GC, `full_gc` right after publishing a ready
+        // buffer, keeps at most one chunk while the directory may hold
+        // every chunk of a database (after its first snapshot): the
+        // index then costs nothing, where one of the directory would
+        // be as large as the directory.  And when the live list is the
+        // large side, its fingerprints still cost a fraction of the
+        // name strings the old code built for it.  A staged file is
+        // live only if its name is canonical and in the list.
+        let live: HashSet<Fingerprint> = chunks.iter().copied().collect();
+        for entry in std::fs::read_dir(&dir)
+            .map_err(|e| chain_error!(e, "failed to list staged chunks", ?dir))?
+            .flatten()
+        {
+            let name = entry.file_name();
+            let fprint = name.to_str().and_then(canonical_chunk_name_fingerprint);
+            if !matches!(fprint, Some(fprint) if live.contains(&fprint)) {
+                delete(&name);
+            }
         }
 
         Ok(())
@@ -2149,4 +2268,303 @@ fn test_chunk_name_roundtrip() {
         fprint2,
         chunk_name_fingerprint(&fingerprint_chunk_name(&fprint2)).expect("should parse")
     );
+}
+
+/// Classifies `names` the way `prepare_ready_buffer` does: through
+/// `index_staged_chunk_name` and `mark_live_staged_chunks`.  (`gc_chunks`
+/// checks names against the live list directly; its end-to-end test
+/// covers it.)
+/// Returns each name with whether it is live, and checks on the way
+/// that every name the index leaves out went to `other`.
+#[cfg(test)]
+fn classify_staged_chunks(names: Vec<OsString>, live: &[Fingerprint]) -> Vec<(OsString, bool)> {
+    let mut index = HashMap::new();
+    let mut others = Vec::new();
+    for name in names.iter().cloned() {
+        index_staged_chunk_name(&mut index, name, &mut |other| others.push(other));
+    }
+    mark_live_staged_chunks(&mut index, live);
+
+    let ret: Vec<(OsString, bool)> = names
+        .into_iter()
+        .map(|name| {
+            let fprint = name.to_str().and_then(canonical_chunk_name_fingerprint);
+            let live = fprint.map_or(false, |fprint| index[&fprint]);
+            (name, live)
+        })
+        .collect();
+
+    let expected_others: Vec<&OsString> = ret
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.to_str()
+                .and_then(canonical_chunk_name_fingerprint)
+                .is_none()
+        })
+        .collect();
+    assert_eq!(others.iter().collect::<Vec<_>>(), expected_others);
+    ret
+}
+
+/// `classify_staged_chunks` must agree with what `prepare_ready_buffer`
+/// and `gc_chunks` used to do: build the set of every live chunk's
+/// name, and look each staged file name up in it.
+#[test]
+fn test_classify_staged_chunks_matches_name_lookup() {
+    use std::collections::HashSet;
+    use std::os::unix::ffi::OsStringExt;
+
+    let fprints: Vec<Fingerprint> = (0..64u64)
+        .map(|i| Fingerprint::new(i.wrapping_mul(0x9e37_79b9_7f4a_7c15), !i))
+        .collect();
+    // Every other fingerprint is live.
+    let live: Vec<Fingerprint> = fprints.iter().step_by(2).copied().collect();
+
+    let mut names: Vec<OsString> = fprints
+        .iter()
+        .map(|f| OsString::from(fingerprint_chunk_name(f)))
+        .collect();
+    // A live chunk's name in upper case: parses to a live fingerprint,
+    // but is not the name we would have staged it under.
+    names.push(OsString::from(
+        fingerprint_chunk_name(&live[0]).to_uppercase(),
+    ));
+    // Right length, but not how we spell chunk names: a leading `+`
+    // (which `u64::from_str_radix` would accept), and a separator of
+    // the right length that isn't ours.
+    let canonical = fingerprint_chunk_name(&live[1]);
+    names.push(OsString::from(format!("+{}", &canonical[1..])));
+    names.push(OsString::from(
+        canonical.replace(&*CHUNK_HASH_SEPARATOR, "%2G"),
+    ));
+    // Right length in bytes, with a multi-byte character straddling
+    // where a hex run ends or starts: byte-offset slicing panics on
+    // those.  (One `é` is two bytes.)
+    for at in [15, 18] {
+        let mut name = canonical.clone().into_bytes();
+        name.splice(at..at + 2, "\u{e9}".bytes());
+        names.push(OsString::from(
+            String::from_utf8(name).expect("valid utf-8"),
+        ));
+    }
+    // Too long: an extra digit in either run, and a trailing byte.
+    names.push(OsString::from(format!("0{}", canonical)));
+    names.push(OsString::from(canonical.replacen(
+        &*CHUNK_HASH_SEPARATOR,
+        &format!("{}0", &*CHUNK_HASH_SEPARATOR),
+        1,
+    )));
+    names.push(OsString::from(format!("{}0", canonical)));
+    // Not chunk names at all.
+    names.push(OsString::from("not-a-chunk"));
+    names.push(OsString::from(""));
+    names.push(OsString::from_vec(vec![0xff, 0xfe, b'x']));
+    // A duplicate, which a directory listing cannot produce but which
+    // should still be classified consistently.
+    names.push(names[0].clone());
+
+    let reference: HashSet<String> = live.iter().map(fingerprint_chunk_name).collect();
+    let expected: Vec<(OsString, bool)> = names
+        .iter()
+        .map(|name| {
+            let live = name.to_str().map_or(false, |name| reference.contains(name));
+            (name.clone(), live)
+        })
+        .collect();
+
+    assert_eq!(classify_staged_chunks(names.clone(), &live), expected);
+    assert_eq!(expected.iter().filter(|(_, live)| *live).count(), 33);
+
+    // With nothing live, nothing is; with nothing staged, nothing to say.
+    assert!(classify_staged_chunks(names, &[])
+        .iter()
+        .all(|(_, live)| !live));
+    assert!(classify_staged_chunks(Vec::new(), &live).is_empty());
+}
+
+/// `chunk_name_fingerprint` slices by byte offset; a name of the
+/// right byte length with a multi-byte character across an offset
+/// must be rejected, not panic.
+#[test]
+fn test_chunk_name_fingerprint_rejects_non_ascii() {
+    let canonical = fingerprint_chunk_name(&Fingerprint::new(1, 2));
+    for at in [15, 18] {
+        let mut name = canonical.clone().into_bytes();
+        name.splice(at..at + 2, "\u{e9}".bytes());
+        let name = String::from_utf8(name).expect("valid utf-8");
+        assert_eq!(name.len(), canonical.len());
+        assert_eq!(chunk_name_fingerprint(&name), None);
+        assert_eq!(canonical_chunk_name_fingerprint(&name), None);
+    }
+}
+
+/// Names for `fprint`'s chunk that `chunk_name_fingerprint` accepts
+/// but `fingerprint_chunk_name` never writes.  `fprint`'s hash must
+/// start with a zero digit.
+#[cfg(test)]
+fn misspelled_chunk_names(fprint: &Fingerprint) -> Vec<String> {
+    let canonical = fingerprint_chunk_name(fprint);
+    assert!(canonical.starts_with('0'));
+    let names = vec![
+        format!("+{}", &canonical[1..]),
+        canonical.replace(&*CHUNK_HASH_SEPARATOR, "%2G"),
+    ];
+    for name in &names {
+        assert_eq!(chunk_name_fingerprint(name), Some(*fprint), "{}", name);
+        assert_eq!(canonical_chunk_name_fingerprint(name), None, "{}", name);
+    }
+    names
+}
+
+/// `prepare_ready_buffer` must link exactly the staged chunks the
+/// manifest names into the ready buffer: nothing dead, nothing
+/// misspelled, and every live one.
+#[test]
+fn test_prepare_ready_buffer_links_exactly_the_live_chunks() {
+    let dir = tempfile::tempdir().expect("must create temp dir");
+    let buf = ReplicationBuffer::new_for_test(dir.path().to_owned());
+    buf.ensure_staging_dir(
+        &ReplicationTargetList {
+            replication_targets: Vec::new(),
+        },
+        /*overwrite_meta=*/ false,
+    );
+
+    let fprints: Vec<Fingerprint> = (0..10u64)
+        // Hex letters in both runs, so the upper-case spelling differs.
+        .map(|i| Fingerprint::new(0xabc0 + i, 0xdef0 + i))
+        .collect();
+    let chunk_dir = buf.staged_chunk_directory();
+    for fprint in &fprints {
+        std::fs::write(chunk_dir.join(fingerprint_chunk_name(fprint)), b"chunk")
+            .expect("must stage");
+    }
+    // A live chunk under spellings we never write, but that
+    // `chunk_name_fingerprint` would accept: a leading `+` for the
+    // leading zero, and another separator.  (Not upper case: that is
+    // the same file on a case-insensitive filesystem.)
+    for name in misspelled_chunk_names(&fprints[0]) {
+        std::fs::write(chunk_dir.join(name), b"chunk").expect("must stage");
+    }
+
+    // Live: the even ones, plus one that isn't staged at all.
+    let mut live: Vec<Fingerprint> = fprints.iter().step_by(2).copied().collect();
+    live.push(Fingerprint::new(999, 999));
+
+    let ready = buf.prepare_ready_buffer(&live).expect("must prepare");
+    let mut subdirs = std::fs::read_dir(ready.path())
+        .expect("must list")
+        .flatten()
+        .map(|entry| entry.path());
+    let unique = subdirs.next().expect("one pseudo-unique subdirectory");
+    assert!(subdirs.next().is_none());
+
+    let mut linked: Vec<String> = std::fs::read_dir(unique.join(CHUNKS))
+        .expect("must list ready chunks")
+        .flatten()
+        .map(|entry| entry.file_name().into_string().expect("utf-8"))
+        .collect();
+    linked.sort();
+    let mut expected: Vec<String> = fprints
+        .iter()
+        .step_by(2)
+        .map(fingerprint_chunk_name)
+        .collect();
+    expected.sort();
+    assert_eq!(linked, expected);
+}
+
+/// `gc_chunks` must delete every staged file the manifest does not
+/// name -- dead chunks, misspelled ones, and things that are not
+/// chunk names at all -- and keep every one it does.
+#[test]
+fn test_gc_chunks_keeps_exactly_the_live_chunks() {
+    let dir = tempfile::tempdir().expect("must create temp dir");
+    let buf = ReplicationBuffer::new_for_test(dir.path().to_owned());
+    buf.ensure_staging_dir(
+        &ReplicationTargetList {
+            replication_targets: Vec::new(),
+        },
+        /*overwrite_meta=*/ false,
+    );
+
+    let fprints: Vec<Fingerprint> = (0..10u64)
+        // Hex letters in both runs, so the upper-case spelling differs.
+        .map(|i| Fingerprint::new(0xabc0 + i, 0xdef0 + i))
+        .collect();
+    let chunk_dir = buf.staged_chunk_directory();
+    let stage = |name: &str| std::fs::write(chunk_dir.join(name), b"chunk").expect("must stage");
+    for fprint in &fprints {
+        stage(&fingerprint_chunk_name(fprint));
+    }
+    let live_name = fingerprint_chunk_name(&fprints[0]);
+    for name in misspelled_chunk_names(&fprints[0]) {
+        stage(&name);
+    }
+    stage(&format!("{}0", live_name));
+    stage("not-a-chunk");
+
+    let live: Vec<Fingerprint> = fprints.iter().step_by(2).copied().collect();
+    buf.gc_chunks(&live).expect("must gc");
+
+    let mut left: Vec<String> = std::fs::read_dir(&chunk_dir)
+        .expect("must list")
+        .flatten()
+        .map(|entry| entry.file_name().into_string().expect("utf-8"))
+        .collect();
+    left.sort();
+    let mut expected: Vec<String> = live.iter().map(fingerprint_chunk_name).collect();
+    expected.sort();
+    assert_eq!(left, expected);
+}
+
+/// Times indexing staged chunk names and marking the live ones
+/// against the name set it replaced, for a chunk list the size of a
+/// 128 GiB database's, with a staging directory of about 1000 chunks
+/// and with one as large as the live list
+/// (`cargo test --release -- --ignored --nocapture
+/// bench_classify_staged_chunks`).
+#[test]
+#[ignore]
+fn bench_classify_staged_chunks() {
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    let live: Vec<Fingerprint> = (0..((128u64 << 30) >> 16))
+        .map(|i| Fingerprint::new(i.wrapping_mul(0x9e37_79b9_7f4a_7c15), !i))
+        .collect();
+    for step in [live.len() / 1000, 1] {
+        let names: Vec<OsString> = live
+            .iter()
+            .step_by(step)
+            .map(|f| OsString::from(fingerprint_chunk_name(f)))
+            .collect();
+        eprintln!("{} staged:", names.len());
+
+        let start = Instant::now();
+        let set: HashSet<String> = live.iter().map(fingerprint_chunk_name).collect();
+        let old = names
+            .iter()
+            .filter(|name| set.contains(name.to_str().unwrap()))
+            .count();
+        drop(set);
+        eprintln!(
+            "  name set:  {:>8.2} ms",
+            start.elapsed().as_secs_f64() * 1e3
+        );
+
+        let start = Instant::now();
+        let mut index = HashMap::new();
+        for name in names {
+            index_staged_chunk_name(&mut index, name, &mut drop);
+        }
+        mark_live_staged_chunks(&mut index, &live);
+        let new = index.values().filter(|live| **live).count();
+        eprintln!(
+            "  classify:  {:>8.2} ms",
+            start.elapsed().as_secs_f64() * 1e3
+        );
+        assert_eq!(old, new);
+    }
 }
