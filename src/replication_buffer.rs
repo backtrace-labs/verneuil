@@ -246,29 +246,6 @@ impl FileIdentifier {
     }
 }
 
-/// The manifest file `ReplicationBuffer::publish_manifest` just wrote,
-/// and the identity it had when we wrote it.
-#[derive(Debug)]
-pub(crate) struct PublishedManifest {
-    /// The published manifest file.  Keep this open for as long as
-    /// `id` is trusted: `id` only identifies *this* inode while a
-    /// descriptor for it remains open.
-    pub file: File,
-    /// `file`'s identity, read from `file`'s own descriptor rather
-    /// than from the path we renamed it to.  Another process could
-    /// have replaced that path the instant after our `rename(2)`;
-    /// stat-ing the path again would then pair our manifest's
-    /// contents with their file's identity, and the next snapshot
-    /// would happily use our value as the base for their file.
-    ///
-    /// `None` if that `fstat` failed.  The manifest is published
-    /// either way -- it is already on disk by then -- and the caller
-    /// simply does not get to cache it; failing the publish here
-    /// would clear the database's version id and force a full
-    /// resnapshot over a stat.
-    pub id: Option<FileIdentifier>,
-}
-
 #[derive(Debug)]
 pub(crate) struct ReplicationBuffer {
     spooling_directory: PathBuf,
@@ -1430,11 +1407,7 @@ impl ReplicationBuffer {
         fields(chunks = manifest.v1.as_ref().map(|v| v.chunks.len())),
         err
     )]
-    pub fn publish_manifest(
-        &self,
-        db_path: &Path,
-        manifest: &Manifest,
-    ) -> Result<PublishedManifest> {
+    pub fn publish_manifest(&self, db_path: &Path, manifest: &Manifest) -> Result<()> {
         use prost::Message;
         use std::io::Write;
 
@@ -1459,14 +1432,9 @@ impl ReplicationBuffer {
             &percent_encode_local_path_uri(db_path)
                 .map_err(|e| chain_error!(e, "invalid manifest name", ?db_path))?,
         );
-        let file = temp
-            .persist(&target)
+        temp.persist(&target)
             .map_err(|e| chain_error!(e, "failed to publish manifest", ?target))?;
-        let id = FileIdentifier::new(&file)
-            .map_err(|e| chain_info!(e, "failed to identify published manifest", ?target))
-            .ok();
-
-        Ok(PublishedManifest { file, id })
+        Ok(())
     }
 
     /// Returns true if there is definitely a ready manifest file for
@@ -1536,19 +1504,11 @@ impl ReplicationBuffer {
         cache_builder: kismet_cache::CacheBuilder,
         targets: &[ReplicationTarget],
     ) -> Result<Option<(Manifest, Option<Arc<Chunk>>)>> {
-        let src = self.staged_manifest_path(db_path)?;
-        read_manifest_at_path(&src, cache_builder, targets)
-    }
-
-    /// Returns the path at which `publish_manifest` publishes
-    /// `db_path`'s manifest, and from which `read_staged_manifest`
-    /// reads it back.
-    pub fn staged_manifest_path(&self, db_path: &Path) -> Result<PathBuf> {
         let mut src = self.spooling_directory.clone();
         src.push(STAGING);
         src.push(META);
         src.push(&percent_encode_local_path_uri(db_path)?);
-        Ok(src)
+        read_manifest_at_path(&src, cache_builder, targets)
     }
 
     /// Returns the path prefix for staged chunks.
